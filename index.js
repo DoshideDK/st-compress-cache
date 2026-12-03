@@ -129,25 +129,130 @@ function countUserTurns() {
     return n;
 }
 
-function isSummaryMessage(m) {
+const GHOST_POOL_KEY = 'compress_ghosts';
+
+function isLegacySummaryMessage(m) {
     return !!(m && m.extra && m.extra[MODULE_NAME] && m.extra[MODULE_NAME].isCompression);
 }
 
+function getGhostPool(ctx = SillyTavern.getContext(), create = false) {
+    const meta = ctx?.chatMetadata;
+    if (!meta || typeof meta !== 'object') return null;
+    if (!meta[GHOST_POOL_KEY] || typeof meta[GHOST_POOL_KEY] !== 'object') {
+        if (!create) return null;
+        meta[GHOST_POOL_KEY] = {};
+    }
+    return meta[GHOST_POOL_KEY];
+}
+
+function createGhostId() {
+    return `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function getGhostId(m) {
+    const id = m?.extra?.[MODULE_NAME]?.ghostId;
+    return typeof id === 'string' && id.trim() ? id.trim() : null;
+}
+
+function getGhostSummary(m, ctx = SillyTavern.getContext()) {
+    const id = getGhostId(m);
+    if (id) {
+        const entry = getGhostPool(ctx, false)?.[id];
+        if (entry && typeof entry === 'object' && String(entry.text ?? '').trim()) {
+            return { id, text: String(entry.text), role: entry.role === 'user' ? 'user' : 'assistant', ts: Number(entry.ts) || 0 };
+        }
+    }
+    // 兼容可能存在的内联格式
+    const inline = m?.extra?.[MODULE_NAME]?.ghostSummary;
+    if (inline && typeof inline === 'object' && String(inline.text ?? '').trim()) {
+        return { id: null, text: String(inline.text), role: inline.role === 'user' ? 'user' : 'assistant', ts: Number(inline.ts) || 0 };
+    }
+    return null;
+}
+
+function putGhostSummaryToPool(summaryObj, ctx = SillyTavern.getContext()) {
+    const pool = getGhostPool(ctx, true);
+    if (!pool) return null;
+    const id = createGhostId();
+    pool[id] = {
+        text: String(summaryObj.text ?? ''),
+        role: summaryObj.role === 'user' ? 'user' : 'assistant',
+        ts: Number(summaryObj.ts) || Date.now(),
+    };
+    return id;
+}
+
+function setGhostIdOnMessage(m, ghostId) {
+    if (!m || typeof m !== 'object' || !ghostId) return;
+    if (!m.extra || typeof m.extra !== 'object') m.extra = {};
+    if (!m.extra[MODULE_NAME] || typeof m.extra[MODULE_NAME] !== 'object') m.extra[MODULE_NAME] = {};
+    delete m.extra[MODULE_NAME].ghostSummary;
+    m.extra[MODULE_NAME].ghostId = ghostId;
+    const sw = Array.isArray(m.swipe_info) ? m.swipe_info[m.swipe_id] : null;
+    if (sw && typeof sw === 'object') {
+        if (!sw.extra || typeof sw.extra !== 'object') sw.extra = {};
+        if (!sw.extra[MODULE_NAME] || typeof sw.extra[MODULE_NAME] !== 'object') sw.extra[MODULE_NAME] = {};
+        delete sw.extra[MODULE_NAME].ghostSummary;
+        sw.extra[MODULE_NAME].ghostId = ghostId;
+    }
+}
+
+function clearGhostSummary(m) {
+    const cleanExtra = (ex) => {
+        if (!ex?.[MODULE_NAME]) return;
+        delete ex[MODULE_NAME].ghostId;
+        delete ex[MODULE_NAME].ghostSummary;
+        if (Object.keys(ex[MODULE_NAME]).length === 0) {
+            delete ex[MODULE_NAME];
+        }
+    };
+    cleanExtra(m?.extra);
+    const sw = Array.isArray(m?.swipe_info) ? m.swipe_info[m.swipe_id] : null;
+    cleanExtra(sw?.extra);
+}
+
+function isSummaryMessage(m) {
+    return isLegacySummaryMessage(m);
+}
+
+function hasSummaryAt(m) {
+    return isLegacySummaryMessage(m) || !!getGhostSummary(m);
+}
+
 // ============================================================
-//  生成拦截器：注入主路径任务的指令（全局函数，供 manifest 引用）
+//  生成拦截器：注入幽灵总结 + 主路径任务指令（全局函数，供 manifest 引用）
 // ============================================================
 
 globalThis.compressInterceptor = async function (chat, _contextSize, _abort, type) {
     try {
         if (!Array.isArray(chat)) return;
+        const ctx = SillyTavern.getContext();
+        const s = getSettings();
 
-        // 任务指令以“追加的 user 消息”放在对话末尾，而不是走 quiet prompt。
+        // 1. 幽灵总结注入：只在生成引用时从 chat_metadata.compress_ghosts 读取并临时插入 chat 副本，
+        //    绝不污染真实 ctx.chat 与 .jsonl
+        if (s.enabled) {
+            for (let i = chat.length - 1; i >= 0; i--) {
+                const ghost = getGhostSummary(chat[i], ctx);
+                if (!ghost) continue;
+                const asUser = ghost.role === 'user';
+                chat.splice(i + 1, 0, {
+                    name: asUser ? (ctx?.name1 || 'User') : (ctx?.name2 || 'Narrator'),
+                    is_user: asUser,
+                    is_system: false,
+                    send_date: new Date(ghost.ts || Date.now()).toISOString(),
+                    mes: ghost.text,
+                    extra: { [MODULE_NAME]: { isCompression: true, isGhostInjected: true, ghostId: ghost.id, ts: ghost.ts } },
+                });
+            }
+        }
+
+        // 2. 任务指令以“追加的 user 消息”放在对话末尾，而不是走 quiet prompt。
         // ST 的 quiet prompt 固定以 system 角色注入在末尾；部分 OpenAI 兼容中转会把
         // system 上提，导致对话以 assistant 结尾，触发“assistant prefill 不支持”400
         // 错误。以 user 消息结尾对任何源都安全。
         // 压缩在后台运行，用户可能同时发消息：只注入到压缩自己的 quiet 生成里
         if (isCompressing && pendingTaskInjection && type === 'quiet') {
-            const ctx = SillyTavern.getContext();
             chat.push({
                 name: ctx?.name1 || 'User',
                 is_user: true,
@@ -262,31 +367,36 @@ function collectTargets(countOverride, keepLast = 0) {
     return { targets, kept };
 }
 
-// 与本次压缩范围相邻的“之前的摘要”（可见的）：
-//   - 从 targets 第一条往前回溯，跳过已隐藏消息，收集连续的可见摘要，遇到可见普通消息即停止
-//     （中间隔着未压缩的可见消息时不合并，避免新摘要覆盖的时间顺序错乱）；
-//   - 以及夹在 targets 中间的可见摘要（指定条数压缩时可能出现）。
+// 与本次压缩范围相邻的“之前的摘要”（兼容幽灵总结锚点 + 历史旧独立摘要楼层）：
+//   - 从 targets 第一条往前回溯：遇到带幽灵摘要的锚点（即便该锚点已被隐藏）或可见旧摘要即收集，
+//     遇到可见普通消息即停止（中间隔着未压缩的可见消息时不合并，避免时间顺序错乱）；
+//   - 以及落在 targets 区间内部（含边界）的幽灵摘要锚点 / 可见旧摘要。
 function collectPrevSummaries(chat, targets) {
     if (!Array.isArray(chat) || targets.length === 0) return [];
     const first = targets[0], last = targets[targets.length - 1];
     const out = [];
     for (let i = first - 1; i >= 0; i--) {
         const m = chat[i];
-        if (!m || m.is_system === true) continue;
-        if (isSummaryMessage(m)) { out.push(i); continue; }
+        if (!m) continue;
+        if (getGhostSummary(m)) { out.push(i); continue; }
+        if (m.is_system === true) continue;
+        if (isLegacySummaryMessage(m)) { out.push(i); continue; }
         break;
     }
     out.reverse();
-    for (let i = first + 1; i < last; i++) {
+    for (let i = first; i <= last; i++) {
         const m = chat[i];
-        if (m && m.is_system !== true && isSummaryMessage(m)) out.push(i);
+        if (!m) continue;
+        if (getGhostSummary(m) || (m.is_system !== true && isLegacySummaryMessage(m))) {
+            if (!out.includes(i)) out.push(i);
+        }
     }
     return out;
 }
 
 function findLastSummaryIndex(chat) {
     for (let i = chat.length - 1; i >= 0; i--) {
-        if (isSummaryMessage(chat[i])) return i;
+        if (hasSummaryAt(chat[i])) return i;
     }
     return -1;
 }
@@ -354,21 +464,36 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
 
     const prevSummaries = s.compressIncludePrevSummary ? collectPrevSummaries(chat, targets) : [];
     const byIndex = (a, b) => a - b;
-    const summarized = [...prevSummaries, ...targets, ...(includeKept ? kept : [])].sort(byIndex);
-    // 需要隐藏的消息：被压缩的消息 + 合并进来的旧摘要（保留的 N 条始终可见）
-    const toHide = [...prevSummaries, ...targets].sort(byIndex);
+    const prevSummarySet = new Set(prevSummaries);
+    const summarized = Array.from(new Set([...prevSummaries, ...targets, ...(includeKept ? kept : [])])).sort(byIndex);
+    // 需要隐藏的消息：被压缩的消息 + 合并进来的旧式独立摘要楼层（保留的 N 条始终可见）
+    const legacyPrevSummaries = prevSummaries.filter((i) => isLegacySummaryMessage(chat[i]));
+    const toHide = Array.from(new Set([...legacyPrevSummaries, ...targets])).sort(byIndex);
 
-    const transcript = summarized.map((i) => {
+    const transcriptParts = [];
+    for (const i of summarized) {
         const m = chat[i];
-        if (isSummaryMessage(m)) return `[Earlier memory summary]\n${m.mes ?? ''}`;
-        const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
-        return `${who}: ${m.mes ?? ''}`;
-    }).join('\n\n');
+        if (!m) continue;
+        if (isLegacySummaryMessage(m)) {
+            transcriptParts.push(`[Earlier memory summary]\n${m.mes ?? ''}`);
+            continue;
+        }
+        if (targets.includes(i) || (includeKept && kept.includes(i))) {
+            const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
+            transcriptParts.push(`${who}: ${m.mes ?? ''}`);
+        }
+        if (prevSummarySet.has(i)) {
+            const ghost = getGhostSummary(m);
+            if (ghost) transcriptParts.push(`[Earlier memory summary]\n${ghost.text}`);
+        }
+    }
+    const transcript = transcriptParts.join('\n\n');
 
     // 后台运行期间聊天可能变化（新消息、删除、切换聊天），记录对象引用和聊天 ID，写回时重新定位
     const chatIdAtStart = getChatId(ctx);
     const targetRefs = targets.map((i) => chat[i]);
     const hideRefs = toHide.map((i) => chat[i]);
+    const prevGhostRefs = prevSummaries.filter((i) => !!getGhostSummary(chat[i])).map((i) => chat[i]);
 
     let result = '';
     if (!silent) toastr.info('压缩已在后台开始，可以继续聊天', '', { timeOut: 2500 });
@@ -426,19 +551,11 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
     }
 
     const summaryText = (s.summaryPrefix || '') + String(result).trim();
-    const asUser = s.compressRole === 'user';
-    const newMsg = {
-        name: asUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Narrator'),
-        is_user: asUser,
-        is_system: false,
-        send_date: ctx.getMessageTimeStamp ? ctx.getMessageTimeStamp() : new Date().toISOString(),
-        mes: summaryText,
-        extra: { [MODULE_NAME]: { isCompression: true, ts: Date.now() } },
-    };
+    const role = s.compressRole === 'user' ? 'user' : 'assistant';
 
     let needReload = false;
     if (s.hideOriginals && liveHide.length > 0) {
-        // 按连续区间分组隐藏，避免 min-max 整段误伤夹在中间的非目标消息（如上一条摘要）
+        // 按连续区间分组隐藏，避免 min-max 整段误伤夹在中间的非目标消息
         const runs = [];
         let runStart = liveHide[0], prev = liveHide[0];
         for (const i of liveHide.slice(1)) {
@@ -460,33 +577,32 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
             console.warn(LOG, '/hide 调用失败，退回手动隐藏：', e);
         }
         if (!hid) {
-            for (const i of liveHide) chat[i].is_system = true;
-            needReload = true;
-        }
-    }
-
-    // 保留了最近几条时，摘要插在被压缩范围之后、保留消息之前，保证时间顺序
-    // 后台期间可能有新消息追加，所以总是插在被压缩范围之后
-    const insertAt = liveTargets[liveTargets.length - 1] + 1;
-    if (insertAt < chat.length) {
-        chat.splice(insertAt, 0, newMsg);
-        needReload = true;
-    } else {
-        chat.push(newMsg);
-        if (!needReload) {
-            try {
-                if (ctx.addOneMessage) ctx.addOneMessage(newMsg);
-            } catch (e) {
-                console.warn(LOG, 'addOneMessage 失败：', e);
+            for (const i of liveHide) {
+                chat[i].is_system = true;
+                $(`#chat > .mes[mesid="${i}"]`).attr('is_system', 'true');
             }
         }
     }
+
+    // 清除已被本次合并掉的旧幽灵摘要
+    for (const ref of prevGhostRefs) {
+        const idx = chat.indexOf(ref);
+        if (idx >= 0) clearGhostSummary(chat[idx]);
+    }
+
+    // 将摘要正文存入 chat_metadata.compress_ghosts 幽灵池，锚点楼层仅保留 ghostId 引用
+    const anchorIdx = liveTargets[liveTargets.length - 1];
+    const anchorMsg = chat[anchorIdx];
+    const ghostId = putGhostSummaryToPool({ text: summaryText, role, ts: Date.now() }, ctxNow);
+    if (ghostId) {
+        setGhostIdOnMessage(anchorMsg, ghostId);
+    }
+
     try {
         if (ctx.saveChat) await ctx.saveChat();
     } catch (e) {
         console.warn(LOG, 'saveChat 失败：', e);
     }
-    // reloadCurrentChat 从服务端重新读取，必须在保存之后
     if (needReload) {
         try {
             if (ctx.reloadCurrentChat) await ctx.reloadCurrentChat();
@@ -495,6 +611,7 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
         }
     }
 
+    renderAllGhostSummaries();
     refreshCounterDisplay();
 
     const msgCount = targets.length + (includeKept ? kept.length : 0);
@@ -805,11 +922,141 @@ async function runAutoCompression() {
 }
 
 // ============================================================
+//  幽灵摘要卡片 UI（附着于锚点楼层底部，不占楼层、不可 Swipe）
+// ============================================================
+
+function renderGhostSummaryForMes(mesId) {
+    const ctx = SillyTavern.getContext();
+    const $mes = $(`#chat > .mes[mesid="${mesId}"]`);
+    if (!$mes.length) return;
+    $mes.find('.cc-ghost-card').remove();
+
+    const s = getSettings();
+    if (!s.enabled) return;
+    const msg = ctx.chat?.[mesId];
+    const ghost = getGhostSummary(msg, ctx);
+    if (!ghost) return;
+
+    const preview = ghost.text.replace(/\s+/g, ' ').slice(0, 48);
+    const $card = $(`
+      <div class="cc-ghost-card" data-mesid="${mesId}">
+        <div class="cc-ghost-header">
+          <i class="fa-solid fa-file-zipper cc-ghost-icon" aria-hidden="true"></i>
+          <span class="cc-ghost-title">压缩摘要（幽灵）</span>
+          <span class="cc-ghost-preview"></span>
+          <div class="cc-ghost-actions">
+            <button type="button" class="cc-ghost-btn cc-ghost-toggle" title="展开/收起摘要">展开</button>
+            <button type="button" class="cc-ghost-btn cc-ghost-edit" title="编辑摘要（仅影响本世界线）">编辑</button>
+            <button type="button" class="cc-ghost-btn cc-ghost-del" title="移除本世界线的幽灵摘要">移除</button>
+          </div>
+        </div>
+        <div class="cc-ghost-body" hidden></div>
+        <div class="cc-ghost-editor" hidden>
+          <textarea class="cc-ghost-textarea text_pole" rows="6"></textarea>
+          <div class="cc-ghost-editor-actions">
+            <button type="button" class="cc-ghost-btn cc-ghost-save">保存</button>
+            <button type="button" class="cc-ghost-btn cc-ghost-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+    `);
+    $card.find('.cc-ghost-preview').text(preview + (ghost.text.length > 48 ? '…' : ''));
+    $card.find('.cc-ghost-body').text(ghost.text);
+
+    const $block = $mes.find('.mes_block').first();
+    if ($block.length) $block.append($card);
+    else $mes.append($card);
+}
+
+function renderAllGhostSummaries() {
+    try {
+        $('#chat > .mes[mesid]').each(function () {
+            const id = Number(this.getAttribute('mesid'));
+            if (Number.isInteger(id)) renderGhostSummaryForMes(id);
+        });
+    } catch { /* ignore */ }
+}
+
+function bindGhostCardHandlers() {
+    $(document).on('click', '.cc-ghost-toggle', function (e) {
+        e.stopPropagation();
+        const $card = $(this).closest('.cc-ghost-card');
+        const $body = $card.find('.cc-ghost-body');
+        const isHidden = $body.prop('hidden');
+        $body.prop('hidden', !isHidden);
+        $(this).text(isHidden ? '收起' : '展开');
+    });
+
+    $(document).on('click', '.cc-ghost-edit', function (e) {
+        e.stopPropagation();
+        const $card = $(this).closest('.cc-ghost-card');
+        const mesId = Number($card.attr('data-mesid'));
+        const ctx = SillyTavern.getContext();
+        const ghost = getGhostSummary(ctx.chat?.[mesId], ctx);
+        if (!ghost) return;
+        $card.find('.cc-ghost-body').prop('hidden', true);
+        $card.find('.cc-ghost-toggle').text('展开');
+        $card.find('.cc-ghost-textarea').val(ghost.text);
+        $card.find('.cc-ghost-editor').prop('hidden', false);
+    });
+
+    $(document).on('click', '.cc-ghost-cancel', function (e) {
+        e.stopPropagation();
+        const $card = $(this).closest('.cc-ghost-card');
+        $card.find('.cc-ghost-editor').prop('hidden', true);
+    });
+
+    $(document).on('click', '.cc-ghost-save', async function (e) {
+        e.stopPropagation();
+        const $card = $(this).closest('.cc-ghost-card');
+        const mesId = Number($card.attr('data-mesid'));
+        const ctx = SillyTavern.getContext();
+        const msg = ctx.chat?.[mesId];
+        if (!msg) return;
+        const nextText = String($card.find('.cc-ghost-textarea').val() ?? '').trim();
+        if (!nextText) {
+            clearGhostSummary(msg);
+        } else {
+            const oldGhost = getGhostSummary(msg, ctx);
+            // Copy-on-Write：写入新 ghostId，避免污染其他引用旧 ghostId 的兄弟世界线
+            const newId = putGhostSummaryToPool({
+                text: nextText,
+                role: oldGhost?.role || 'assistant',
+                ts: Date.now(),
+            }, ctx);
+            if (newId) setGhostIdOnMessage(msg, newId);
+        }
+        try { if (ctx.saveChat) await ctx.saveChat(); } catch { /* ignore */ }
+        renderGhostSummaryForMes(mesId);
+        refreshCounterDisplay();
+    });
+
+    $(document).on('click', '.cc-ghost-del', async function (e) {
+        e.stopPropagation();
+        const $card = $(this).closest('.cc-ghost-card');
+        const mesId = Number($card.attr('data-mesid'));
+        const ctx = SillyTavern.getContext();
+        const msg = ctx.chat?.[mesId];
+        if (!msg) return;
+        clearGhostSummary(msg);
+        try { if (ctx.saveChat) await ctx.saveChat(); } catch { /* ignore */ }
+        renderGhostSummaryForMes(mesId);
+        refreshCounterDisplay();
+    });
+}
+
+// 暴露给 st-toolkit 等外部扩展的轻量刷新钩子
+globalThis.__ccRefreshGhostSummaries = renderAllGhostSummaries;
+
+// ============================================================
 //  自动模式：事件监听
 // ============================================================
 function onChatMutated() {
     // 等 ST 完成本次修改后再刷新显示
-    setTimeout(() => refreshCounterDisplay(), 100);
+    setTimeout(() => {
+        renderAllGhostSummaries();
+        refreshCounterDisplay();
+    }, 100);
 }
 
 function onGenerationEnded() {
@@ -1404,11 +1651,12 @@ jQuery(async () => {
         await refreshUI();
         bindUI();
         bindMenuHandlers();
+        bindGhostCardHandlers();
         syncMenuButtons();
         registerSlashCommand();
 
         const { eventSource, event_types } = ctx;
-        for (const ev of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_DELETED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']) {
+        for (const ev of ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_DELETED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'MORE_MESSAGES_LOADED', 'CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED']) {
             if (event_types[ev]) eventSource.on(event_types[ev], onChatMutated);
         }
         eventSource.on(event_types.GENERATION_STARTED, (type, _opts, dryRun) => {
@@ -1417,8 +1665,14 @@ jQuery(async () => {
         eventSource.on(event_types.GENERATION_ENDED, () => { userGenerating = false; });
         if (event_types.GENERATION_STOPPED) eventSource.on(event_types.GENERATION_STOPPED, () => { userGenerating = false; });
         eventSource.on(event_types.GENERATION_ENDED, onGenerationEnded);
-        eventSource.on(event_types.CHAT_CHANGED, () => refreshCounterDisplay());
+        eventSource.on(event_types.CHAT_CHANGED, () => {
+            setTimeout(() => {
+                renderAllGhostSummaries();
+                refreshCounterDisplay();
+            }, 80);
+        });
 
+        renderAllGhostSummaries();
         console.log(LOG, '已加载');
     } catch (e) {
         console.error(LOG, '初始化失败：', e);

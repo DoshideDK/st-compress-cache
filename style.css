@@ -22,3 +22,91 @@
     width: 100%;
     resize: vertical;
 }
+
+/* ==================== 幽灵摘要卡片（不占楼层） ==================== */
+.cc-ghost-card {
+    margin-top: 8px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px dashed var(--SmartThemeBorderColor, rgba(160, 180, 220, 0.35));
+    background: var(--SmartThemeBlurTintColor, rgba(20, 24, 34, 0.35));
+    font-size: 0.86em;
+    line-height: 1.45;
+}
+
+.cc-ghost-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.cc-ghost-icon {
+    opacity: 0.75;
+    flex-shrink: 0;
+}
+
+.cc-ghost-title {
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    opacity: 0.9;
+}
+
+.cc-ghost-preview {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.6;
+}
+
+.cc-ghost-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.cc-ghost-btn {
+    padding: 1px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.18));
+    background: transparent;
+    color: inherit;
+    font-size: 0.85em;
+    cursor: pointer;
+    opacity: 0.78;
+}
+
+.cc-ghost-btn:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.cc-ghost-body {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.1));
+    white-space: pre-wrap;
+    word-break: break-word;
+    opacity: 0.9;
+}
+
+.cc-ghost-editor {
+    margin-top: 6px;
+}
+
+.cc-ghost-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+}
+
+.cc-ghost-editor-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    margin-top: 4px;
+}
