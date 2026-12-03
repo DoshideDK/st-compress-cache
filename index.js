@@ -117,7 +117,7 @@ function countUserTurns() {
     let pendingUser = false;
     for (let i = findLastSummaryIndex(chat) + 1; i < chat.length; i++) {
         const m = chat[i];
-        if (!m || m.is_system === true || isSummaryMessage(m)) continue;
+        if (!m || m.is_system === true) continue;
         if (m.is_user) {
             pendingUser = true;
         } else if (pendingUser && String(m.mes ?? '').trim()) {
@@ -130,10 +130,6 @@ function countUserTurns() {
 }
 
 const GHOST_POOL_KEY = 'compress_ghosts';
-
-function isLegacySummaryMessage(m) {
-    return !!(m && m.extra && m.extra[MODULE_NAME] && m.extra[MODULE_NAME].isCompression);
-}
 
 function getGhostPool(ctx = SillyTavern.getContext(), create = false) {
     const meta = ctx?.chatMetadata;
@@ -156,18 +152,15 @@ function getGhostId(m) {
 
 function getGhostSummary(m, ctx = SillyTavern.getContext()) {
     const id = getGhostId(m);
-    if (id) {
-        const entry = getGhostPool(ctx, false)?.[id];
-        if (entry && typeof entry === 'object' && String(entry.text ?? '').trim()) {
-            return { id, text: String(entry.text), role: entry.role === 'user' ? 'user' : 'assistant', ts: Number(entry.ts) || 0 };
-        }
-    }
-    // 兼容可能存在的内联格式
-    const inline = m?.extra?.[MODULE_NAME]?.ghostSummary;
-    if (inline && typeof inline === 'object' && String(inline.text ?? '').trim()) {
-        return { id: null, text: String(inline.text), role: inline.role === 'user' ? 'user' : 'assistant', ts: Number(inline.ts) || 0 };
-    }
-    return null;
+    if (!id) return null;
+    const entry = getGhostPool(ctx, false)?.[id];
+    if (!entry || typeof entry !== 'object' || !String(entry.text ?? '').trim()) return null;
+    return {
+        id,
+        text: String(entry.text),
+        role: entry.role === 'user' ? 'user' : 'assistant',
+        ts: Number(entry.ts) || 0,
+    };
 }
 
 function putGhostSummaryToPool(summaryObj, ctx = SillyTavern.getContext()) {
@@ -186,13 +179,11 @@ function setGhostIdOnMessage(m, ghostId) {
     if (!m || typeof m !== 'object' || !ghostId) return;
     if (!m.extra || typeof m.extra !== 'object') m.extra = {};
     if (!m.extra[MODULE_NAME] || typeof m.extra[MODULE_NAME] !== 'object') m.extra[MODULE_NAME] = {};
-    delete m.extra[MODULE_NAME].ghostSummary;
     m.extra[MODULE_NAME].ghostId = ghostId;
     const sw = Array.isArray(m.swipe_info) ? m.swipe_info[m.swipe_id] : null;
     if (sw && typeof sw === 'object') {
         if (!sw.extra || typeof sw.extra !== 'object') sw.extra = {};
         if (!sw.extra[MODULE_NAME] || typeof sw.extra[MODULE_NAME] !== 'object') sw.extra[MODULE_NAME] = {};
-        delete sw.extra[MODULE_NAME].ghostSummary;
         sw.extra[MODULE_NAME].ghostId = ghostId;
     }
 }
@@ -201,7 +192,6 @@ function clearGhostSummary(m) {
     const cleanExtra = (ex) => {
         if (!ex?.[MODULE_NAME]) return;
         delete ex[MODULE_NAME].ghostId;
-        delete ex[MODULE_NAME].ghostSummary;
         if (Object.keys(ex[MODULE_NAME]).length === 0) {
             delete ex[MODULE_NAME];
         }
@@ -209,14 +199,6 @@ function clearGhostSummary(m) {
     cleanExtra(m?.extra);
     const sw = Array.isArray(m?.swipe_info) ? m.swipe_info[m.swipe_id] : null;
     cleanExtra(sw?.extra);
-}
-
-function isSummaryMessage(m) {
-    return isLegacySummaryMessage(m);
-}
-
-function hasSummaryAt(m) {
-    return isLegacySummaryMessage(m) || !!getGhostSummary(m);
 }
 
 // ============================================================
@@ -339,7 +321,7 @@ function collectTargets(countOverride, keepLast = 0) {
     const chat = SillyTavern.getContext().chat;
     if (!Array.isArray(chat) || chat.length === 0) return { targets: [], kept: [] };
 
-    const eligible = (m) => m && m.is_system !== true && !isSummaryMessage(m);
+    const eligible = (m) => m && m.is_system !== true;
 
     let skip = Math.max(0, Math.floor(Number(keepLast) || 0));
     let end = chat.length; // targets 范围的开区间上界
@@ -367,10 +349,10 @@ function collectTargets(countOverride, keepLast = 0) {
     return { targets, kept };
 }
 
-// 与本次压缩范围相邻的“之前的摘要”（兼容幽灵总结锚点 + 历史旧独立摘要楼层）：
-//   - 从 targets 第一条往前回溯：遇到带幽灵摘要的锚点（即便该锚点已被隐藏）或可见旧摘要即收集，
+// 与本次压缩范围相邻的“之前的幽灵摘要”锚点：
+//   - 从 targets 第一条往前回溯：遇到带幽灵摘要的锚点（即便该锚点已被隐藏）即收集，
 //     遇到可见普通消息即停止（中间隔着未压缩的可见消息时不合并，避免时间顺序错乱）；
-//   - 以及落在 targets 区间内部（含边界）的幽灵摘要锚点 / 可见旧摘要。
+//   - 以及落在 targets 区间内部（含边界）的幽灵摘要锚点。
 function collectPrevSummaries(chat, targets) {
     if (!Array.isArray(chat) || targets.length === 0) return [];
     const first = targets[0], last = targets[targets.length - 1];
@@ -380,15 +362,13 @@ function collectPrevSummaries(chat, targets) {
         if (!m) continue;
         if (getGhostSummary(m)) { out.push(i); continue; }
         if (m.is_system === true) continue;
-        if (isLegacySummaryMessage(m)) { out.push(i); continue; }
         break;
     }
     out.reverse();
     for (let i = first; i <= last; i++) {
         const m = chat[i];
-        if (!m) continue;
-        if (getGhostSummary(m) || (m.is_system !== true && isLegacySummaryMessage(m))) {
-            if (!out.includes(i)) out.push(i);
+        if (m && getGhostSummary(m) && !out.includes(i)) {
+            out.push(i);
         }
     }
     return out;
@@ -396,19 +376,19 @@ function collectPrevSummaries(chat, targets) {
 
 function findLastSummaryIndex(chat) {
     for (let i = chat.length - 1; i >= 0; i--) {
-        if (hasSummaryAt(chat[i])) return i;
+        if (getGhostSummary(chat[i])) return i;
     }
     return -1;
 }
 
-// 历史 token：上一次摘要之后所有可见、非摘要消息的 token 数（含“保留最近 N 条”，它不影响触发）
+// 历史 token：上一次摘要之后所有可见消息的 token 数（含“保留最近 N 条”，它不影响触发）
 async function countHistoryTokens() {
     const ctx = SillyTavern.getContext();
     const chat = ctx.chat;
     if (!Array.isArray(chat) || chat.length === 0) return 0;
     const start = findLastSummaryIndex(chat) + 1;
     const text = chat.slice(start)
-        .filter((m) => m && m.is_system !== true && !isSummaryMessage(m))
+        .filter((m) => m && m.is_system !== true)
         .map((m) => String(m.mes ?? ''))
         .join('\n\n');
     if (!text) return 0;
@@ -466,18 +446,13 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
     const byIndex = (a, b) => a - b;
     const prevSummarySet = new Set(prevSummaries);
     const summarized = Array.from(new Set([...prevSummaries, ...targets, ...(includeKept ? kept : [])])).sort(byIndex);
-    // 需要隐藏的消息：被压缩的消息 + 合并进来的旧式独立摘要楼层（保留的 N 条始终可见）
-    const legacyPrevSummaries = prevSummaries.filter((i) => isLegacySummaryMessage(chat[i]));
-    const toHide = Array.from(new Set([...legacyPrevSummaries, ...targets])).sort(byIndex);
+    // 需要隐藏的消息：被压缩的原始消息（保留的 N 条始终可见）
+    const toHide = [...targets].sort(byIndex);
 
     const transcriptParts = [];
     for (const i of summarized) {
         const m = chat[i];
         if (!m) continue;
-        if (isLegacySummaryMessage(m)) {
-            transcriptParts.push(`[Earlier memory summary]\n${m.mes ?? ''}`);
-            continue;
-        }
         if (targets.includes(i) || (includeKept && kept.includes(i))) {
             const who = m.is_user ? (ctx.name1 || 'User') : (m.name || ctx.name2 || 'Character');
             transcriptParts.push(`${who}: ${m.mes ?? ''}`);
@@ -493,7 +468,7 @@ async function runCompression(countOverride, { silent = false, auto = false } = 
     const chatIdAtStart = getChatId(ctx);
     const targetRefs = targets.map((i) => chat[i]);
     const hideRefs = toHide.map((i) => chat[i]);
-    const prevGhostRefs = prevSummaries.filter((i) => !!getGhostSummary(chat[i])).map((i) => chat[i]);
+    const prevGhostRefs = prevSummaries.map((i) => chat[i]);
 
     let result = '';
     if (!silent) toastr.info('压缩已在后台开始，可以继续聊天', '', { timeOut: 2500 });
